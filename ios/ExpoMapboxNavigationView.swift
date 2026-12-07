@@ -68,7 +68,13 @@ class ExpoMapboxNavigationView: ExpoView {
 
 class ExpoMapboxNavigationViewController: UIViewController {
     // Use a shared navigation provider but create separate instances for each view
-    static let navigationProvider: MapboxNavigationProvider = MapboxNavigationProvider(coreConfig: CoreConfig(routingConfig: RoutingConfig(fasterRouteDetectionConfig: Optional<FasterRouteDetectionConfig>.none),locationSource: .live ))
+    //
+    // ttsConfig: .localOnly makes every spoken instruction use the on-device AVSpeechSynthesizer.
+    // The default (.default) is a MultiplexedSpeechSynthesizer that speaks with Mapbox's cloud voice
+    // and silently falls back to the device voice whenever a speech request fails (offline, slow
+    // network, API error), so drivers heard two different voices within one trip (MOB-394). The
+    // device voice is also what the app's own notes read-out (expo-speech) uses.
+    static let navigationProvider: MapboxNavigationProvider = MapboxNavigationProvider(coreConfig: CoreConfig(routingConfig: RoutingConfig(fasterRouteDetectionConfig: Optional<FasterRouteDetectionConfig>.none),locationSource: .live, ttsConfig: .localOnly))
 
     // MapboxNavigationProvider.routeVoiceController is COMPUTED, not lazily stored: its getter
     // calls RouteVoiceController.init(routeProgressing:...) and TTSConfig.speechSynthesizer(...),
