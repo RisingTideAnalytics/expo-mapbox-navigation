@@ -17,7 +17,6 @@ import androidx.constraintlayout.widget.ConstraintSet
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import com.mapbox.api.directions.v5.models.RouteOptions
-import com.mapbox.bindgen.Expected
 import com.mapbox.common.location.Location
 import com.mapbox.geojson.Point
 import com.mapbox.geojson.utils.PolylineUtils
@@ -91,8 +90,6 @@ import com.mapbox.navigation.ui.maps.route.line.api.MapboxRouteLineView
 import com.mapbox.navigation.ui.maps.route.line.model.*
 import com.mapbox.navigation.voice.api.*
 import com.mapbox.navigation.voice.model.SpeechAnnouncement
-import com.mapbox.navigation.voice.model.SpeechError
-import com.mapbox.navigation.voice.model.SpeechValue
 import com.mapbox.navigation.voice.model.SpeechVolume
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -326,34 +323,27 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
                     .build()
     private var tripProgressApi = MapboxTripProgressApi(tripProgressFormatter)
 
-    private var speechApi = MapboxSpeechApi(context, currentLocale.toLanguageTag())
-    private val voiceInstructionsPlayerCallback =
-            MapboxNavigationConsumer<SpeechAnnouncement> { value -> speechApi.clean(value) }
+    // Nothing to release after playback: announcements carry no downloaded file (see below).
+    private val voiceInstructionsPlayerCallback = MapboxNavigationConsumer<SpeechAnnouncement> {}
 
-    private val speechCallback =
-            MapboxNavigationConsumer<Expected<SpeechError, SpeechValue>> { expected ->
-                expected.fold(
-                        { error ->
-                            voiceInstructionsPlayer.play(
-                                    error.fallback,
-                                    voiceInstructionsPlayerCallback
-                            )
-                        },
-                        { value ->
-                            voiceInstructionsPlayer.play(
-                                    value.announcement,
-                                    voiceInstructionsPlayerCallback
-                            )
-                        }
-                )
-            }
     private val voiceInstructionsObserver = VoiceInstructionsObserver { voiceInstructions ->
         // Muting must do more than zero the playback volume. MapboxVoiceInstructionsPlayer requests
         // Android audio focus (AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) before every announcement, so
         // playing at volume 0 still ducked music from other apps at each maneuver while muted.
-        // Skipping generation entirely also avoids the voice-mp3 fetch. See applyMuteState.
+        // Skip playback entirely while muted. See applyMuteState.
         if (isMuted) return@VoiceInstructionsObserver
-        speechApi.generate(voiceInstructions, speechCallback)
+        val text = voiceInstructions.announcement() ?: return@VoiceInstructionsObserver
+        // Always speak with the on-device TextToSpeech engine: an announcement with no `file` is
+        // played by the player's TTS path. This used to go through MapboxSpeechApi, which played
+        // Mapbox's cloud voice when the request succeeded and the device voice (error.fallback)
+        // whenever it failed (offline, slow network, API error), so drivers heard two different
+        // voices within one trip (MOB-394). The device voice is also what the app's own notes
+        // read-out (expo-speech) uses.
+        val announcement =
+                SpeechAnnouncement.Builder(text)
+                        .ssmlAnnouncement(voiceInstructions.ssmlAnnouncement())
+                        .build()
+        voiceInstructionsPlayer.play(announcement, voiceInstructionsPlayerCallback)
     }
 
     private val routesRequestCallback =
@@ -424,7 +414,6 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
                     }
 
                     // Clear speech
-                    speechApi.cancel()
                     voiceInstructionsPlayer.clear()
 
                     this@ExpoMapboxNavigationView.onRouteChanged(mapOf())
@@ -992,7 +981,6 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
         if (mapboxNavigation?.isDestroyed != true) {
             mapboxNavigation?.stopTripSession()
         }
-        speechApi.cancel()
         voiceInstructionsPlayer.shutdown()
         mapView.location.removeOnIndicatorPositionChangedListener(
                 onIndicatorPositionChangedListener
@@ -1152,11 +1140,11 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
      * Single entry point for changing the mute state: keeps `isMuted`, the player volume and the
      * sound-button icon in step, and releases audio focus when muting.
      *
-     * Zeroing the volume alone is not enough. MapboxSpeechApi and MapboxVoiceInstructionsPlayer
-     * still run for every instruction, and the player takes Android audio focus before each
-     * (silent) playback, so other apps' audio ducked at every maneuver while muted. Generation is
-     * gated in `voiceInstructionsObserver`; anything already in flight is dropped here so focus is
-     * given back immediately rather than after an inaudible announcement finishes.
+     * Zeroing the volume alone is not enough. MapboxVoiceInstructionsPlayer still runs for every
+     * instruction, and the player takes Android audio focus before each (silent) playback, so
+     * other apps' audio ducked at every maneuver while muted. Playback is gated in
+     * `voiceInstructionsObserver`; anything already in flight is dropped here so focus is given
+     * back immediately rather than after an inaudible announcement finishes.
      */
     private fun applyMuteState(muted: Boolean) {
         isMuted = muted
@@ -1165,7 +1153,6 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
                 .findViewById<ImageView>(com.mapbox.navigation.ui.components.R.id.buttonIcon)
                 .setImageResource(if (muted) R.drawable.icon_mute else R.drawable.icon_sound)
         if (muted) {
-            speechApi.cancel()
             voiceInstructionsPlayer.clear()
         }
     }
@@ -1274,7 +1261,6 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
         // Release the outgoing instances before replacing them. A MapboxVoiceInstructionsPlayer owns
         // a TTS engine, a MediaPlayer and — while announcing — Android audio focus, so an orphaned
         // one keeps other apps' audio ducked with nothing left to stop it.
-        speechApi.cancel()
         voiceInstructionsPlayer.shutdown()
 
         voiceInstructionsPlayer =
@@ -1282,7 +1268,6 @@ class ExpoMapboxNavigationView(context: Context, appContext: AppContext) :
         voiceInstructionsPlayer.volume(
                 SpeechVolume(if (isMuted) 0.0f else 1.0f)
         ) // Initial volume based on current isMuted state
-        speechApi = MapboxSpeechApi(context, currentLocale.toLanguageTag())
 
         if (currentMapStyle != null) {
             mapboxMap.loadStyle(currentMapStyle!!) { style: Style ->
